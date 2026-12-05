@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "run_abaplint: arguments schema",
+  "description": "Input contract for the 'run_abaplint' tool: one static abaplint run over a single ABAP file. Strict contract: required fields, enum, ranges, additional properties forbidden. Descriptions are in English because the model reads this schema on every call; human-facing documents are kept in Russian.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["file_path", "severity", "max_findings"],
+  "properties": {
+    "file_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Path to the ABAP file to check, relative to the homework root. PATH CONTAINMENT: the path must resolve inside the homework folder; absolute paths and '..' traversals outside it are rejected. The file name must follow the abapGit convention '<object name>.<object type>.abap', e.g. zcl_order_calc.clas.abap."
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["error", "warning", "all"],
+      "description": "Output filter: 'error' returns Error-severity issues only, 'warning' Warning only, 'all' everything. The clean flag in the result reflects the full run and does not depend on this filter."
+    },
+    "max_findings": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50,
+      "description": "Maximum number of findings in the response. If there are more, the response is truncated (truncated = true); the full count is in total."
+    }
+  }
+}

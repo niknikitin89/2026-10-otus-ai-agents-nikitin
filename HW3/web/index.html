@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>ABAP Code Copilot: контекст и streaming (ДЗ3)</title>
+<style>
+  /* Явные цвета: страница должна читаться и в темной, и в светлой теме браузера */
+  html { background: #f6f7f9; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 860px; margin: 32px auto;
+         padding: 0 16px; background: #f6f7f9; color: #1f2328; }
+  h2 { margin-bottom: 4px; }
+  .sub { color: #57606a; font-size: 13px; margin-bottom: 16px; }
+  input[type=text] { width: 100%; padding: 7px; margin: 3px 0; box-sizing: border-box;
+                     background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  select, button { padding: 7px 12px; background: #ffffff; color: #1f2328;
+                   border: 1px solid #d0d7de; }
+  #out { white-space: pre-wrap; border: 1px solid #d0d7de; border-radius: 8px;
+         padding: 12px; min-height: 110px; margin-top: 12px;
+         background: #ffffff; color: #1f2328; }
+  #timeline { list-style: none; padding: 0; font-size: 13px; color: #6639ba;
+              margin: 8px 0 0; }
+  #timeline li { padding: 1px 0; }
+  #stat { color: #57606a; font-size: 13px; margin-top: 6px; }
+  .err { color: #c62828; }
+</style>
+</head>
+<body>
+<h2>ABAP Code Copilot</h2>
+<div class="sub">ДЗ3: подключение контекста (файл кода + search_standards) и streaming ответа (SSE).
+  Модель: qwen/qwen3.5-9b в LM Studio (reasoning_effort=none) или мок-режим.</div>
+
+<label>Вопрос агенту:</label>
+<input type="text" id="q"
+       value="Проверь файл и объясни нарушения по нашим стандартам.">
+<label>Файл для контекста (пусто = не прикреплять):</label>
+<input type="text" id="file"
+       value="abap_copilot/fixtures/src/zcl_order_calc.clas.abap">
+<div class="row">
+  <select id="mode">
+    <option value="real">реальная модель</option>
+    <option value="mock">мок (детерминированный)</option>
+  </select>
+  <button onclick="viaSSE()">Запустить (SSE)</button>
+  <button onclick="blocking()">Блокирующий (для сравнения)</button>
+  <button onclick="stop()">Стоп</button>
+</div>
+
+<div id="out"></div>
+<ul id="timeline"></ul>
+<div id="stat"></div>
+
+<script>
+const out = document.getElementById('out'), tl = document.getElementById('timeline'),
+      stat = document.getElementById('stat');
+let t0, first, abort, ms0;
+
+function body() {
+  return JSON.stringify({
+    question: document.getElementById('q').value,
+    file_path: document.getElementById('file').value || null,
+    mode: document.getElementById('mode').value,
+  });
+}
+function reset() {
+  out.textContent = ''; out.classList.remove('err'); tl.innerHTML = '';
+  t0 = performance.now(); ms0 = Date.now(); first = null; stat.textContent = '';
+}
+function addEv(e) {
+  const li = document.createElement('li');
+  li.textContent = `[${String(Math.round(e.t_ms)).padStart(5)} мс] ${pretty(e)}`;
+  tl.appendChild(li);
+}
+function pretty(e) {
+  switch (e.type) {
+    case 'context_attached': return `контекст: ${e.file} (${e.chars} симв.${e.truncated ? ', обрезан' : ''})`;
+    case 'tool_start': return `тул ${e.name}(${JSON.stringify(e.args)})`;
+    case 'tool_end': return `тул ${e.name} завершен за ${e.ms} мс: ${JSON.stringify(e.summary)}`;
+    case 'done': return `готово: ${e.steps} шаг(а), режим ${e.mode}`;
+    default: return e.type;
+  }
+}
+function show(e) {
+  if (e.type === 'token') {
+    if (first === null) {
+      first = performance.now() - t0;
+      stat.textContent = `первый токен: ${Math.round(first)} мс`;
+    }
+    out.append(e.text);
+  } else if (e.type === 'done') {
+    stat.textContent += ` · весь ответ: ${e.total_ms} мс · TTFT: ${e.ttft_ms} мс · событий в таймлайне выше`;
+  }
+}
+
+// SSE через fetch: EventSource умеет только GET, а нам нужен POST с телом
+async function viaSSE() {
+  reset(); abort = new AbortController();
+  const res = await fetch('/chat/stream', { method: 'POST', signal: abort.signal,
+    headers: { 'Content-Type': 'application/json' }, body: body() });
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read().catch(() => ({ done: true }));
+    if (done) break;
+    buf += value;
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {          // событие кончается пустой строкой
+      const block = buf.slice(0, i); buf = buf.slice(i + 2);
+      const data = block.split('\n').find(l => l.startsWith('data: '));
+      if (data) {
+        const ev = JSON.parse(data.slice(6));
+        addEv(ev); show(ev);
+      }
+    }
+  }
+}
+
+async function blocking() {
+  reset();
+  const r = await fetch('/chat', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: body() });
+  const d = await r.json();
+  out.textContent = d.answer || '(пусто)';
+  stat.textContent = `блокирующий вызов: весь ответ за ${d.total_ms} мс (TTFT = total: экран молчал до конца)`;
+}
+
+function stop() {
+  if (abort) abort.abort();  // разрыв SSE: агент прекращает шаги
+  out.insertAdjacentText('beforeend', '\n[поток закрыт клиентом]');
+}
+</script>
+</body>
+</html>
