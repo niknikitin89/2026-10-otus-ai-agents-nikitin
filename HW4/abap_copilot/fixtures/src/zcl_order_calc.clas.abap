@@ -8,10 +8,10 @@ CLASS zcl_order_calc IMPLEMENTATION.
     DATA lt_orders TYPE STANDARD TABLE OF vbak.
     DATA lv_where TYPE string.
     DATA lv_count TYPE i.
-* semantic issue S-2: WHERE clause is built by string concatenation
+* build the selection condition from the customer parameter
     CONCATENATE 'kunnr = ''' iv_customer '''' INTO lv_where.
     SELECT * FROM vbak INTO TABLE lt_orders WHERE (lv_where).
-* semantic issue S-5: UPDATE without AUTHORITY-CHECK before it
+* write back the read orders
     UPDATE zorder_db FROM TABLE lt_orders.
 * lint finding: obsolete statement
     MOVE sy-subrc TO lv_count.

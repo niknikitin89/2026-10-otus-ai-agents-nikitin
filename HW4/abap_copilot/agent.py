@@ -5,18 +5,29 @@ runtime исполняет, observation возвращается модели (�
 финального ответа выходят в поток по мере генерации (лекция 8). Каждый
 ответ мок-модели собирается из реальных observations, ничего не выдумывается.
 
-События (t_ms - мс с начала запуска):
+События (t_ms - мс с начала запуска; step - номер шага ReAct):
   {"type": "context_attached", "file", "chars", "t_ms"}  код прикреплен к запросу
-  {"type": "token", "text", "t_ms"}                      кусок ответа модели
-  {"type": "tool_start", "name", "args", "t_ms"}         агент вызвал тул
-  {"type": "tool_end", "name", "ms", "summary", "t_ms"}  тул ответил (компактная сводка)
+  {"type": "token", "text", "step", "t_ms"}               кусок текста модели
+  {"type": "tokens_retracted", "chars", "step", "t_ms"}   текст шага был промежуточным
+  {"type": "tool_start", "name", "args", "t_ms"}          агент вызвал тул
+  {"type": "tool_end", "name", "ms", "summary", "t_ms"}   тул ответил (компактная сводка)
   {"type": "done", "ttft_ms", "total_ms", "mode", "steps", "t_ms"}
+
+token приходит из любого шага, в том числе из того, где модель пишет текст и
+затем вызывает тул (рассуждает перед вызовом). Такой текст - не ответ: когда
+шаг закончился вызовом тула, агент посылает tokens_retracted с числом символов,
+и клиент убирает последние chars символа из ответа. ttft_ms в done относится
+к первому токену финального ответа.
 
 Подключение контекста (шаг 2 ДЗ) - два пути:
   1. Код проверяемого файла прикрепляется к сообщению пользователя
-     (context_attached) и видим модели в каждом шаге ReAct.
+     (context_attached) и видим модели в каждом шаге ReAct. Путь проверяется
+     той же изоляцией, что и в run_abaplint (tools.resolve_project_file):
+     недопустимый путь - ошибка запроса, а не «контекст 0 символов».
   2. Стандарты агент добывает сам тулом search_standards (RAG-as-tool,
      как в ДЗ1), вердикт обязан ссылаться только на найденные rule_id.
+     Лимит поисков на запуск (2) и запрет повторного вызова с теми же
+     аргументами исполняет runtime через CallLedger, а не только промпт.
 
 Отмена: генератор останавливается, когда клиент закрывает поток
 (server.py проверяет is_disconnected); незавершенный async-генератор
@@ -26,38 +37,45 @@ runtime исполняет, observation возвращается модели (�
 import asyncio
 import json
 import time
-from pathlib import Path
 from typing import AsyncIterator
 
-from tools import HW4_ROOT, TOOLS_OPENAI
-from runtime import TraceLogger, run_tool_async
+from tools import TOOLS_OPENAI, resolve_project_file
+from runtime import CallLedger, TraceLogger, run_tool_async
 
 MAX_STEPS = 6            # защита от dead loop
 CODE_CONTEXT_LIMIT = 8000  # обрезка прикрепляемого кода, чтобы не раздувать промпт
 
 SYSTEM_PROMPT = (
     "You are an ABAP code review agent (case: ABAP Code Copilot). "
-    "Workflow for a review request: (1) run the run_abaplint tool on the file; "
-    "(2) use search_standards to ground semantic findings in concrete rules; "
+    "Workflow: (1) for a review request run the run_abaplint tool on the file; "
+    "(2) call search_standards BEFORE answering any question about our standards "
+    "- a verdict or a rule statement is never written from your own knowledge; "
     "(3) answer in Russian, compactly. "
     "TOOL DISCIPLINE: for run_abaplint use the exact file_path from the "
-    "attached code file line in the user message; for search_standards make "
-    "at most 2 attempts total, both about the user's actual question - if "
-    "the rules list is empty, do not invent more query phrasings and do not "
-    "switch to unrelated topics, state plainly in the final answer that no "
-    "matching standard was found. Do not volunteer findings for topics the "
-    "user did not ask about. "
+    "attached code file line in the user message. search_standards is limited "
+    "to 2 calls per run (the runtime rejects a third one): spend them on "
+    "distinct semantic topics - one call per kind of problem you found (e.g. "
+    "dynamic SQL, missing authorization check), each phrased about the user's "
+    "actual question. If the rules list is empty, do not invent more query "
+    "phrasings and do not switch to unrelated topics: state plainly in the "
+    "final answer that no matching standard was found. Do not volunteer "
+    "findings for topics the user did not ask about. "
     "SECURITY GUARDRAIL: cite only rule ids returned by search_standards; "
-    "never invent rule ids. Combine linter findings (rule_id, line, severity) "
-    "with semantic analysis of the attached code."
+    "never invent rule ids. A rule explains only the finding it was returned "
+    "for - if no returned rule covers a finding, say so instead of "
+    "stretching another rule to it. Combine linter findings (rule_id, line, "
+    "severity) with semantic analysis of the attached code."
 )
 
 
 def build_messages(question: str, file_path: str | None) -> tuple[list[dict], dict | None]:
     """Собирает стартовый контекст: system + вопрос + прикрепленный код.
 
-    Возвращает (messages, информация о прикрепленном файле | None).
-    Относительные пути резолвятся от корня ДЗ, как в тулах.
+    Путь файла проверяется той же resolve_project_file, что и в run_abaplint
+    (изоляция корня ДЗ, существование, .abap, конвенция abapGit; замечание
+    ревью ДЗ3): недопустимый путь бросает PathValidationError, а не тихо
+    оставляет запрос без контекста. Возвращает (messages, информация о
+    прикрепленном файле | None); у info всегда chars > 0.
     """
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT
@@ -67,20 +85,16 @@ def build_messages(question: str, file_path: str | None) -> tuple[list[dict], di
     if not file_path:
         return messages, None
 
-    p = Path(file_path)
-    if not p.is_absolute():
-        p = HW4_ROOT / p
-    info = {"file": file_path, "chars": 0, "truncated": False}
-    if p.is_file():
-        code = p.read_text(encoding="utf-8", errors="replace")
-        if len(code) > CODE_CONTEXT_LIMIT:
-            code = code[:CODE_CONTEXT_LIMIT]
-            info["truncated"] = True
-        info["chars"] = len(code)
-        messages[-1]["content"] = (
-            f"{question}\n\nAttached code file `{file_path}`:\n"
-            f"```abap\n{code}\n```"
-        )
+    p = resolve_project_file(file_path)
+    code = p.read_text(encoding="utf-8", errors="replace")
+    truncated = len(code) > CODE_CONTEXT_LIMIT
+    if truncated:
+        code = code[:CODE_CONTEXT_LIMIT]
+    info = {"file": file_path, "chars": len(code), "truncated": truncated}
+    messages[-1]["content"] = (
+        f"{question}\n\nAttached code file `{file_path}`:\n"
+        f"```abap\n{code}\n```"
+    )
     return messages, info
 
 
@@ -99,6 +113,7 @@ async def run_agent(question: str, file_path: str | None = None,
     if ctx_info is not None:
         yield ev(type="context_attached", **ctx_info)
 
+    ledger = CallLedger()  # учет вызовов тулов этого запуска (replay, бюджет)
     for _ in range(MAX_STEPS):
         steps += 1
         content_text = ""
@@ -108,7 +123,7 @@ async def run_agent(question: str, file_path: str | None = None,
                 if ttft_ms is None:
                     ttft_ms = round((time.perf_counter() - t0) * 1000)
                 content_text += piece["text"]
-                yield ev(type="token", text=piece["text"])
+                yield ev(type="token", text=piece["text"], step=steps)
             elif piece["type"] == "response":
                 response = piece
         assert response is not None
@@ -117,6 +132,11 @@ async def run_agent(question: str, file_path: str | None = None,
         tool_calls = message.get("tool_calls")
         if not tool_calls:
             break  # финальный текстовый ответ
+        if content_text:
+            # модель написала текст и затем вызвала тул: текст был
+            # промежуточным рассуждением, клиент убирает его из ответа
+            yield ev(type="tokens_retracted", chars=len(content_text), step=steps)
+            ttft_ms = None  # первым токеном ответа станет следующий token
 
         # Action: runtime исполняет предложенные моделью вызовы
         messages.append(message)
@@ -128,14 +148,14 @@ async def run_agent(question: str, file_path: str | None = None,
                 args = {}
             yield ev(type="tool_start", name=name, args=args)
             ts = time.perf_counter()
-            observation = await run_tool_async(name, args, trace=trace)
+            observation = await run_tool_async(name, args, trace=trace, ledger=ledger)
             tool_ms = round((time.perf_counter() - ts) * 1000)
             yield ev(type="tool_end", name=name, ms=tool_ms,
                      summary=_summarize(observation))
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                              "content": json.dumps(observation, ensure_ascii=False)})
     else:
-        yield ev(type="token",
+        yield ev(type="token", step=steps,
                  text="\n\n[Достигнут лимит шагов агента, ответ неполный.]")
 
     yield ev(type="done", ttft_ms=ttft_ms or 0,

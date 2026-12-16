@@ -3,25 +3,32 @@
 Что делает:
   1. читает карточки context/standards.json и графовую надстройку
      context/graph_seed.json (области, RELATED_TO, примеры good/bad);
-  2. векторизует каждую карточку (title + text) через LM Studio bge-m3,
-     кэш - context/embeddings_cache.json (после seed мок-режим и JSON-backend
-     работают без LM Studio);
+  2. векторизует карточки (title + text) и фиксированные запросы демо через
+     LM Studio bge-m3 и записывает постоянный кэш
+     context/embeddings_cache.json - ровно этот набор и ничего сверх того
+     (после seed мок-режим и JSON-backend работают без LM Studio, а поиск
+     этот файл уже не меняет);
   3. записывает граф: MERGE-запросы идемпотентны - повторный запуск не создает
      дублей узлов и связей; векторный индекс rule_vec создается/проверяется
-     по фактической размерности эмбеддингов.
+     по фактической размерности эмбеддингов; у правил сохраняется имя модели
+     эмбеддингов (embed_model), чтобы поиск заметил смену модели.
 
-Backend: HW4_GRAPH=neo4j (по умолчанию; нужен запущенный Docker с контейнером
-hw4-neo4j). Если Neo4j недоступен, кэш векторов все равно заполняется и
-печатается подсказка про HW4_GRAPH=json.
+Backend графа: по умолчанию neo4j (нужен запущенный Docker с контейнером
+hw4-neo4j). Если база недоступна, кэш все равно сохраняется, но скрипт честно
+сообщает [WARN] и возвращает код 1: молча «успешно» засеять граф встроенным
+JSON-стором нельзя - у того нет данных, кроме кэша. Явный HW4_GRAPH=json
+только записывает кэш, граф не трогает.
 
 В stdout только ASCII-статус (консоль Windows в cp1251); детали - в README.
 """
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "abap_copilot"))
 
-from embeddings import EmbeddingError, embed_texts, dim  # noqa: E402
+from demo import MOCK_SEARCH_QUERIES  # noqa: E402
+from embeddings import EmbeddingError, embed_permanent  # noqa: E402
 from graph_store import (GraphStoreError, load_rules, load_seed,  # noqa: E402
                          make_store, rule_embed_text)
 
@@ -30,42 +37,52 @@ def main() -> int:
     rules = load_rules()
     seed = load_seed()
 
-    # 1. векторизация карточек (заполняет и кэш)
+    # 1. векторизация: карточки правил + фиксированные запросы демо -> постоянный кэш
     rule_ids = sorted(rules)
+    texts = [rule_embed_text(rules[rid]) for rid in rule_ids] + list(MOCK_SEARCH_QUERIES)
     try:
-        vectors = embed_texts([rule_embed_text(rules[rid]) for rid in rule_ids])
-    except EmbeddingError as exc:
-        print(f"[FAIL] embeddings: {exc}")
+        vectors = embed_permanent(texts)
+    except (EmbeddingError, ValueError) as exc:
+        kind = f" ({'transient' if exc.transient else 'configuration'})" \
+            if isinstance(exc, EmbeddingError) else ""
+        print(f"[FAIL] embeddings{kind}: {exc}")
         return 1
-    rule_vectors = dict(zip(rule_ids, vectors))
-    print(f"[OK] embeddings: {len(rule_vectors)} rules, dim={dim()}")
+    rule_vectors = dict(zip(rule_ids, vectors[:len(rule_ids)]))
+    print(f"[OK] embeddings cache: {len(rule_vectors)} rules + "
+          f"{len(MOCK_SEARCH_QUERIES)} demo queries, dim={len(vectors[0])}")
 
-    # 2. запись графа (кэш уже сохранен - JSON-backend теперь работает офлайн)
+    # 2. запись графа (кэш уже сохранен - мок и JSON-backend работают офлайн)
+    if os.environ.get("HW4_GRAPH", "").lower() == "json":
+        print("[OK] cache only (HW4_GRAPH=json): the graph store is not seeded")
+        return 0
     try:
-        store = make_store()
+        store = make_store("neo4j", check_seed=False)
     except GraphStoreError as exc:
         print(f"[WARN] graph store unavailable: {exc}")
-        print("[INFO] embeddings cache is saved; use HW4_GRAPH=json to run "
-              "without Neo4j")
+        print("[INFO] embeddings cache is saved; start the Neo4j container and "
+              "re-run, or run the demo with HW4_GRAPH=json")
         return 1
     try:
-        store.init_schema(dim())
+        store.init_schema(len(vectors[0]))
         store.seed(rule_vectors)
         counts = store.counts()
+        store.check_seeded()  # сверка базы с кэшем и моделью сразу после записи
+    except GraphStoreError as exc:
+        print(f"[FAIL] seed: {exc}")
+        return 1
     finally:
         store.close()
 
-    backend = store.BACKEND_NAME
     expected = {"rules": len(rules), "areas": len(seed["areas"]),
                 "examples": len(seed["examples"]), "related": len(seed["related"])}
-    ok = (backend == "json" or counts == expected)
-    print(f"[{'OK' if ok else 'FAIL'}] seed ({backend}): "
+    ok = counts == expected
+    print(f"[{'OK' if ok else 'FAIL'}] seed (neo4j): "
           f"Rule={counts.get('rules')}/{expected['rules']}, "
           f"Area={counts.get('areas')}/{expected['areas']}, "
           f"Example={counts.get('examples')}/{expected['examples']}, "
           f"RELATED_TO={counts.get('related')}/{expected['related']}")
-    if backend == "json":
-        print("[INFO] JSON backend: counts are derived from context/graph_seed.json")
+    if not ok:
+        print(f"[INFO] expected {expected}, got {counts}")
     return 0 if ok else 1
 
 

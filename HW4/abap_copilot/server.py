@@ -22,16 +22,31 @@ _PKG_DIR = Path(__file__).resolve().parent
 if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from agent import run_agent
 from llm import make_llm
 from runtime import TraceLogger
+from tools import PathValidationError, resolve_project_file
 
 app = FastAPI(title="ABAP Code Copilot - ДЗ урока 11: память агента (гибридный поиск)")
 WEB = Path(__file__).resolve().parent.parent / "web" / "index.html"
+
+
+def _check_context_path(file_path: str | None) -> None:
+    """Ранняя валидация пути прикрепляемого кода (замечание ревью ДЗ3):
+    недопустимый путь -> HTTP 400 с подсказкой еще до старта ответа. Для
+    /chat/stream это важно: после начала SSE-потока статус уже не изменить.
+    build_messages проверит путь еще раз - проверка дешевая (stat)."""
+    if not file_path:
+        return
+    try:
+        resolve_project_file(file_path)
+    except PathValidationError as exc:
+        raise HTTPException(status_code=400,
+                            detail=f"{exc.message} ({exc.hint})") from exc
 
 
 class Ask(BaseModel):
@@ -56,13 +71,18 @@ async def index():
 
 @app.post("/chat")
 async def chat(ask: Ask):
-    """Блокирующий вызов: собирает весь ответ (для сравнения задержек)."""
+    """Блокирующий вызов: собирает весь ответ (для сравнения задержек).
+    Текст шагов, закончившихся вызовом тула, в ответ не входит (tokens_retracted).
+    Недопустимый file_path -> HTTP 400 с подсказкой."""
+    _check_context_path(ask.file_path)
     trace = TraceLogger()
     text, meta = "", {}
     async for e in run_agent(ask.question, ask.file_path, llm=_llm_for(ask),
                              trace=trace, mode_label=ask.mode or "real"):
         if e["type"] == "token":
             text += e["text"]
+        elif e["type"] == "tokens_retracted" and e["chars"] > 0:
+            text = text[:-e["chars"]]
         elif e["type"] == "done":
             meta = {k: v for k, v in e.items() if k not in ("type", "t_ms")}
     return {"answer": text, **meta}
@@ -70,7 +90,11 @@ async def chat(ask: Ask):
 
 @app.post("/chat/stream")
 async def chat_stream(ask: Ask, request: Request):
-    """SSE: события агента в поток; уход клиента останавливает генерацию."""
+    """SSE: события агента в поток; уход клиента останавливает генерацию.
+    Недопустимый file_path -> HTTP 400 до старта потока (после начала
+    SSE статус ответа уже не изменить)."""
+    _check_context_path(ask.file_path)
+
     async def events():
         trace = TraceLogger()
         n = 0

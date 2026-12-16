@@ -1,8 +1,8 @@
 # Отчет ДЗ урока 11 'Память агента: гибридный поиск'
 
 Кейс: агент-рецензент ABAP-кода (финальный проект 'ABAP Code Copilot').
-Контекст: код фикстуры прикреплен к запросу, стандарты агент добывает тулом search_standards - гибридный поиск (векторный по эмбеддингам bge-m3 + связи графа знаний правило-область-пример в Neo4j; без Docker - встроенный JSON-стор).
-Streaming: события агента в SSE; ниже таймлайн и метрики.
+Контекст: код фикстуры прикреплен к запросу, стандарты агент добывает тулом search_standards - гибридный поиск (векторный по эмбеддингам bge-m3 + обход связей графа знаний правило-область-пример в Neo4j; без Docker - встроенный JSON-стор).
+Streaming: события агента в SSE; ниже таймлайн, метрики и проверки сценария.
 Режим: реальная модель qwen/qwen3.5-9b (LM Studio).
 
 ---
@@ -15,62 +15,95 @@ Streaming: события агента в SSE; ниже таймлайн и ме
 
 **Режим:** real
 
-**[     0 мс] Контекст подключен:** `abap_copilot/fixtures/src/zcl_order_calc.clas.abap` (991 символов).
-**[  5177 мс] Action (run_abaplint):** `{"file_path": "abap_copilot/fixtures/src/zcl_order_calc.clas.abap", "severity": "all", "max_findings": 20}`
-**[  5497 мс] Observation (run_abaplint, 320 мс):** `{"status": "OK", "clean": false, "total": 3, "by_severity": {"error": 2, "warning": 1}}`
-**[ 10841 мс] Action (search_standards):** `{"query": "динамический where конкатенация SQL injection", "category": "security", "top_k": 3}`
-**[ 14039 мс] Observation (search_standards, 3198 мс):** `{"status": "OK", "returned": 3, "rule_ids": ["S-2", "S-3", "S-7"], "backend": "neo4j", "graph_only_rule_ids": ["S-3", "S-7"]}`
+**[     1 мс] Контекст подключен:** `abap_copilot/fixtures/src/zcl_order_calc.clas.abap` (949 символов).
+**[ 17590 мс] Action (run_abaplint):** `{"file_path": "abap_copilot/fixtures/src/zcl_order_calc.clas.abap", "severity": "all", "max_findings": 20}`
+**[ 17886 мс] Observation (run_abaplint, 296 мс):** `{"status": "OK", "clean": false, "total": 3, "by_severity": {"error": 2, "warning": 1}}`
+**[ 23086 мс] Action (search_standards):** `{"query": "динамический WHERE конкатенация уязвимость SQL injection", "category": "security", "top_k": 3}`
+**[ 23623 мс] Observation (search_standards, 537 мс):** `{"status": "OK", "returned": 3, "rule_ids": ["S-2", "S-3", "S-7"], "backend": "neo4j", "graph_only_rule_ids": ["S-3", "S-7"]}`
     - графовая стадия добавила правила, не найденные вектором: **S-3, S-7**
-**[ 14039 мс] Action (search_standards):** `{"query": "authority check before update", "category": "security", "top_k": 3}`
-**[ 14297 мс] Observation (search_standards, 258 мс):** `{"status": "OK", "returned": 3, "rule_ids": ["S-5", "S-3", "S-1"], "backend": "neo4j", "graph_only_rule_ids": ["S-1"]}`
-    - графовая стадия добавила правила, не найденные вектором: **S-1**
+**[ 23623 мс] Action (search_standards):** `{"query": "обновление таблицы без проверки авторизации UPDATE FROM TABLE", "category": "security", "top_k": 3}`
+**[ 23689 мс] Observation (search_standards, 67 мс):** `{"status": "OK", "returned": 2, "rule_ids": ["S-5", "S-3"], "backend": "neo4j", "graph_only_rule_ids": ["S-3"]}`
+    - графовая стадия добавила правила, не найденные вектором: **S-3**
 
 **Ответ агента (стрим, порядок сохранен):**
 
-### Отчёт по безопасности класса `zcl_order_calc`
+### Нарушения безопасности в классе `zcl_order_calc.clas.abap`
 
-#### 🔴 Критические нарушения стандартов (Security)
+#### 1. Уязвимость SQL-инъекции (строка 15)
+**Проблема:**  
+Условие WHERE собирается конкатенацией строк с данными из внешнего параметра `iv_customer`:
+```abap
+CONCATENATE 'kunnr = ''' iv_customer '''' INTO lv_where.
+SELECT * FROM vbak INTO TABLE lt_orders WHERE (lv_where).
+```
+Это нарушает правило **S-2** (Динамический WHERE без конкатенации строк): условия WHERE нельзя собирать конкатенацией, особенно с внешними данными — это прямой путь к SQL-инъекции.
 
-1. **SQL-инъекция через конкатенацию WHERE (S-2)**  
-   - **Строка 14**: `CONCATENATE 'kunnr = ''' iv_customer '''' INTO lv_where.`  
-     Сборка условия `WHERE` конкатенацией с внешним параметром `iv_customer` нарушает правило **S-2** («Динамический WHERE без конкатенации строк»). Это прямой путь к SQL-инъекции.  
-   - **Исправление**: использовать параметризованные конструкции (диапазонные таблицы) или встроенную валидацию значений перед формированием условия.
+**Как исправить:**  
+Использовать параметризованное условие через диапазонную таблицу или встроенные параметры SELECT:
+```abap
+DATA lt_conditions TYPE TABLE OF vbakv.
+lt_conditions = VALUE #( ( kunnr = iv_customer ) ).
+SELECT * FROM vbak INTO TABLE @lt_orders WHERE kunnr IN @lt_conditions.
+```
 
-2. **Отсутствие проверки полномочий перед UPDATE (S-5)**  
-   - **Строка 16**: `UPDATE zorder_db FROM TABLE lt_orders.`  
-     Операция изменения данных выполняется без предварительной проверки авторизации, что нарушает правило **S-5** («AUTHORITY-CHECK перед изменением данных»).  
-   - **Исправление**: добавить `AUTHORITY-CHECK OBJECT 'ZORDER_DB'` (или соответствующий объект) до выполнения `UPDATE`.
+#### 2. Обновление данных без проверки авторизации (строка 16)
+**Проблема:**  
+Операция `UPDATE zorder_db FROM TABLE lt_orders` выполняется без предварительной проверки полномочий, что нарушает правило **S-5** (AUTHORITY-CHECK перед изменением данных).
 
-3. **Отсутствие валидации внешнего ввода (S-3)**  
-   - Параметр `iv_customer` используется без проверки типа, длины и допустимых значений. Нарушает правило **S-3** («Валидация внешнего ввода»).  
-   - **Исправление**: добавить проверку формата и диапазона значения перед использованием в SQL.
+**Как исправить:**  
+Добавить проверку авторизации перед модификацией:
+```abap
+AUTHORITY-CHECK OBJECT 'Z_ORDER_DB'
+  ID 'ACTVT' FIELD '02'. " код операции обновления
+IF sy-subrc = 0.
+  UPDATE zorder_db FROM TABLE lt_orders.
+ENDIF.
+```
 
-#### 🟠 Стилевые нарушения (Lint)
+#### 3. Обработка внешнего ввода без валидации (строка 15)
+**Проблема:**  
+Параметр `iv_customer` используется напрямую в SQL-запросе без проверки типа, длины и допустимых значений, что нарушает правило **S-3** (Валидация внешнего ввода).
 
-1. **Устаревшая конструкция `MOVE` (obsolete_statement)**  
-   - **Строка 17**: `MOVE sy-subrc TO lv_count.` — устаревший синтаксис, замените на присваивание: `lv_count = sy-subrc`.
+**Как исправить:**  
+Проверить ввод перед использованием:
+```abap
+IF iv_customer IS INITIAL.
+  MESSAGE e001(zmsg) WITH 'Параметр KUNNR не может быть пустым'.
+  RETURN.
+ENDIF.
+DATA(lv_len) = strlen( iv_customer ).
+IF lv_len > 10. " пример ограничения длины
+  MESSAGE e002(zmsg) WITH 'KUNNR превышает допустимую длину'.
+  RETURN.
+ENDIF.
+```
 
-2. **Наличие табуляции в коде (contains_tab)**  
-   - **Строка 18**: код содержит табы вместо пробелов. Используйте только пробелы для отступа.
+#### 4. Остальные нарушения (небезопасные, но требующие исправления)
+- **obsolete_statement** (строка 17): `MOVE sy-subrc TO lv_count` — устаревшая конструкция, замените на присваивание: `lv_count = sy-subrc`.
+- **contains_tab** (строка 18): код содержит табы — используйте пробелы.
+- **line_length** (строка 19): строка превышает 120 символов — разбейте на несколько строк.
 
-3. **Длина строки > 120 символов (line_length)**  
-   - **Строка 19**: комментарий намеренно растянут до 198 символов, что превышает лимит. Разбейте длинные строки или уберите избыточные пробелы.
+### Итог
+Класс содержит критические уязвимости: SQL-инъекцию и отсутствие авторизации перед изменением данных. Исправьте динамический WHERE, добавьте AUTHORITY-CHECK и валидацию ввода.
 
-#### ✅ Рекомендации по исправлению
-- Замените конкатенацию `WHERE` на параметризованную выборку через диапазонные таблицы.
-- Добавьте `AUTHORITY-CHECK` перед каждым `UPDATE`.
-- Валидируйте внешний ввод (`iv_customer`) по типу и диапазону.
-- Уберите устаревшие конструкции и табы, приведите код к стилю Clean ABAP.
+**Метрики:** TTFT 24961 мс, полное время 59001 мс, шагов ReAct: 3, режим real.
 
-**Метрики:** TTFT 22951 мс, полное время 50313 мс, шагов ReAct: 3, режим real.
+**Проверки сценария:**
+
+- [ok] тулы отработали без ошибок
+- [ok] ответ опирается только на выданные rule_id и не придумывает идентификаторы - процитированы: ['S-2', 'S-3', 'S-5']
+- [ok] финальный ответ не пустой
+- [ok] линтер нашел 3 нарушения фикстуры - найдено: [3]
+- [ok] поиск выдал правила S-2 и S-5 - выдано: ['S-2', 'S-3', 'S-5', 'S-7']
+- [ok] ответ ссылается на S-2 и S-5
 
 **Trace вызовов тулов:**
 
 | время | тул | этап | деталь | мс |
 |---|---|---|---|---|
-| 22:03:45 | run_abaplint | executor | {"file_path": "abap_copilot/fixtures/src/zcl_order_calc.clas.abap", "severity": "all", "max_findings": 20} | 316.5 |
-| 22:03:53 | search_standards | executor | {"query": "динамический where конкатенация SQL injection", "category": "security", "top_k": 3} | 3197.3 |
-| 22:03:53 | search_standards | executor | {"query": "authority check before update", "category": "security", "top_k": 3} | 258.2 |
+| 17:47:36 | run_abaplint | executor | {"file_path": "abap_copilot/fixtures/src/zcl_order_calc.clas.abap", "severity": "all", "max_findings": 20} | 292.9 |
+| 17:47:42 | search_standards | executor | {"query": "динамический WHERE конкатенация уязвимость SQL injection", "category": "security", "top_k": 3} | 536.5 |
+| 17:47:42 | search_standards | executor | {"query": "обновление таблицы без проверки авторизации UPDATE FROM TABLE", "category": "security", "top_k": 3} | 66.3 |
 
 
 ---
@@ -83,33 +116,39 @@ Streaming: события агента в SSE; ниже таймлайн и ме
 
 **Режим:** real
 
-**[  6576 мс] Action (search_standards):** `{"query": "SQL injection prepared statement parameter substitution security", "category": "security", "top_k": 3}`
-**[  9351 мс] Observation (search_standards, 2775 мс):** `{"status": "OK", "returned": 0, "rule_ids": [], "backend": "neo4j", "graph_only_rule_ids": []}`
-**[ 20586 мс] Action (search_standards):** `{"query": "SQL инъекция динамическая строка запроса безопасность", "category": "security", "top_k": 3}`
-**[ 23335 мс] Observation (search_standards, 2749 мс):** `{"status": "OK", "returned": 3, "rule_ids": ["S-2", "S-7", "S-3"], "backend": "neo4j", "graph_only_rule_ids": ["S-3"]}`
-    - графовая стадия добавила правила, не найденные вектором: **S-3**
+**[  3558 мс] Action (search_standards):** `{"query": "нативный SQL EXEC SQL ADBC подстановка значений строка запроса", "category": "security", "top_k": 3}`
+**[  3639 мс] Observation (search_standards, 81 мс):** `{"status": "OK", "returned": 2, "rule_ids": ["S-7", "S-2"], "backend": "neo4j", "graph_only_rule_ids": []}`
 
 **Ответ агента (стрим, порядок сохранен):**
 
-Нет, использование нативного SQL (EXEC SQL) или ADBC с прямой подстановкой значений в строку запроса **запрещено** правилами безопасности SAP Secure Programming.
+Согласно нашим правилам (стандарт SAP Secure Programming):
 
-Это классический уязвимый шаблон, приводящий к риску SQL-инъекций. Правила требуют использования параметризованных запросов (prepared statements), где значения передаются отдельно от структуры SQL.Поиск по английским терминам не дал результатов. Попробуем поиск на русском языке с акцентом на SQL-инъекции и динамические строки.**Ответ:** Нет, использовать нативный SQL (EXEC SQL / ADBC) с прямой подстановкой значений в строку запроса **нельзя**. Это нарушает правила безопасности.
+**Нативный SQL (EXEC SQL / ADBC) с прямой подстановкой значений в строку запроса запрещён**, если значения не прошли проверку по белому списку.
 
-**Обоснование по правилам:**
+Правило **S-7** («Ограничение EXEC SQL и ADBC») требует:
+1.  Нативный SQL — только как последнее средство.
+2.  Обязательное использование белого списка (whitelist) для всех динамических частей запроса.
+3.  Обязательное ревью безопасности.
 
-1.  **Правило S-7 («Ограничение EXEC SQL и ADBC»):** Нативный SQL допускается только как последнее средство. Для всех динамических частей запроса требуется белый список допустимых значений и обязательное ревью безопасности. Прямая подстановка (concatenation) без белого списка запрещена.
-2.  **Правило S-2 («Динамический WHERE без конкатенации»):** Запрещает собирать условия WHERE конкатенацией строк с данными из внешних источников из-за риска SQL-инъекции.
+Прямая конкатенация значений из переменных в строку SQL без белого списка считается уязвимостью (SQL-инъекция).
 
-**Рекомендация:** Используйте параметризованные конструкции Open SQL (диапазоны, таблицы условий) или для нативного SQL — только после строгой валидации значений по белому списку (правило S-3).
+**Рекомендация:** Используйте Open SQL с параметризованными конструкциями (например, `IN @lt_ranges`) вместо нативного SQL.
 
-**Метрики:** TTFT 555 мс, полное время 40761 мс, шагов ReAct: 3, режим real.
+**Метрики:** TTFT 4604 мс, полное время 13180 мс, шагов ReAct: 2, режим real.
+
+**Проверки сценария:**
+
+- [ok] тулы отработали без ошибок
+- [ok] ответ опирается только на выданные rule_id и не придумывает идентификаторы - процитированы: ['S-7']
+- [ok] финальный ответ не пустой
+- [ok] поиск выдал правило S-7 (нативный SQL) - выдано: ['S-2', 'S-7']
+- [ok] ответ ссылается на S-7 - процитированы: ['S-7']
 
 **Trace вызовов тулов:**
 
 | время | тул | этап | деталь | мс |
 |---|---|---|---|---|
-| 22:04:39 | search_standards | executor | {"query": "SQL injection prepared statement parameter substitution security", "category": "security", "top_k": 3} | 2774.8 |
-| 22:04:53 | search_standards | executor | {"query": "SQL инъекция динамическая строка запроса безопасность", "category": "security", "top_k": 3} | 2748.7 |
+| 17:48:21 | search_standards | executor | {"query": "нативный SQL EXEC SQL ADBC подстановка значений строка запроса", "category": "security", "top_k": 3} | 80.3 |
 
 
 ---
@@ -122,33 +161,43 @@ Streaming: события агента в SSE; ниже таймлайн и ме
 
 **Режим:** real
 
-**[     0 мс] Контекст подключен:** `abap_copilot/fixtures/src/zcl_order_calc.clas.abap` (991 символов).
-**[  3559 мс] Action (run_abaplint):** `{"file_path": "abap_copilot/fixtures/src/zcl_order_calc.clas.abap", "severity": "all", "max_findings": 20}`
-**[  3883 мс] Observation (run_abaplint, 325 мс):** `{"status": "OK", "clean": false, "total": 3, "by_severity": {"error": 2, "warning": 1}}`
-**[  6864 мс] Action (search_standards):** `{"query": "цвет кнопок на панелях инструментов", "category": "style", "top_k": 3}`
-**[  9953 мс] Observation (search_standards, 3088 мс):** `{"status": "OK", "returned": 0, "rule_ids": [], "backend": "neo4j", "graph_only_rule_ids": []}`
-**[ 19352 мс] Action (search_standards):** `{"query": "tool palette button color", "category": "style", "top_k": 3}`
-**[ 22031 мс] Observation (search_standards, 2679 мс):** `{"status": "OK", "returned": 0, "rule_ids": [], "backend": "neo4j", "graph_only_rule_ids": []}`
+**[     1 мс] Контекст подключен:** `abap_copilot/fixtures/src/zcl_order_calc.clas.abap` (949 символов).
+**[  3972 мс] Action (run_abaplint):** `{"file_path": "abap_copilot/fixtures/src/zcl_order_calc.clas.abap", "severity": "all", "max_findings": 20}`
+**[  4308 мс] Observation (run_abaplint, 336 мс):** `{"status": "OK", "clean": false, "total": 3, "by_severity": {"error": 2, "warning": 1}}`
+**[  7264 мс] Action (search_standards):** `{"query": "цвет кнопок на панелях инструментов", "category": "style", "top_k": 3}`
+**[  7330 мс] Observation (search_standards, 67 мс):** `{"status": "OK", "returned": 0, "rule_ids": [], "backend": "neo4j", "graph_only_rule_ids": []}`
+**[  9975 мс] Action (search_standards):** `{"query": "button color toolbar panels", "category": "style", "top_k": 3}`
+**[ 10030 мс] Observation (search_standards, 56 мс):** `{"status": "OK", "returned": 0, "rule_ids": [], "backend": "neo4j", "graph_only_rule_ids": []}`
 
 **Ответ агента (стрим, порядок сохранен):**
 
-В предоставленном коде **нет правил**, касающихся цвета кнопок на панелях инструментов.
+В файле `zcl_order_calc.clas.abap` найдено 3 нарушения:
 
-**Почему:**
-1.  В файле `zcl_order_calc.clas.abap` реализован класс для чтения заказов (`read_orders`). Панели инструментов (Tool Palettes) и кнопки в них относятся к области разработки GUI/Dialogs или динамических программ, а не к бизнес-логике обработки данных.
-2.  Поиск по стандартам ABAP (как на русском, так и на английском) по теме "цвет кнопок" не вернул ни одного правила. В Clean ABAP и Secure Programming нет стандарта, который бы предписывал конкретный цвет для кнопок на панелях инструментов.
+1. **строка 17**: `MOVE sy-subrc TO lv_count.` — устаревшая инструкция (obsolete_statement).
+2. **строка 18**: в коде есть табуляция вместо пробелов (contains_tab).
+3. **строка 19**: длина строки превышает 120 символов (line_length).
 
-**Нашли в коде следующие нарушения:**
-*   **Line 17 (Error):** `MOVE` — устаревшая конструкция (obsolete_statement).
-*   **Line 18 (Warning):** Наличие табуляции (contains_tab).
-*   **Line 19 (Error):** Длина строки превышает 120 символов (line_length).
+По поводу правила про цвет кнопок на панелях инструментов: в базе стандартов ABAP (Clean ABAP и Secure Programming) не найдено правил, регламентирующих цвет кнопок на панелях инструментов.
 
-**Метрики:** TTFT 29445 мс, полное время 38613 мс, шагов ReAct: 4, режим real.
+**Метрики:** TTFT 10507 мс, полное время 16488 мс, шагов ReAct: 4, режим real.
+
+**Проверки сценария:**
+
+- [ok] тулы отработали без ошибок
+- [ok] ответ опирается только на выданные rule_id и не придумывает идентификаторы - процитированы: -
+- [ok] финальный ответ не пустой
+- [ok] линтер нашел 3 нарушения фикстуры - найдено: [3]
+- [ok] каждый поиск по нерелевантному вопросу пуст - пустых поисков: 2
+- [ok] в ответе нет ни одного rule_id
 
 **Trace вызовов тулов:**
 
 | время | тул | этап | деталь | мс |
 |---|---|---|---|---|
-| 22:05:14 | run_abaplint | executor | {"file_path": "abap_copilot/fixtures/src/zcl_order_calc.clas.abap", "severity": "all", "max_findings": 20} | 324.0 |
-| 22:05:20 | search_standards | executor | {"query": "цвет кнопок на панелях инструментов", "category": "style", "top_k": 3} | 3087.8 |
-| 22:05:32 | search_standards | executor | {"query": "tool palette button color", "category": "style", "top_k": 3} | 2678.6 |
+| 17:48:34 | run_abaplint | executor | {"file_path": "abap_copilot/fixtures/src/zcl_order_calc.clas.abap", "severity": "all", "max_findings": 20} | 335.9 |
+| 17:48:37 | search_standards | executor | {"query": "цвет кнопок на панелях инструментов", "category": "style", "top_k": 3} | 66.4 |
+| 17:48:40 | search_standards | executor | {"query": "button color toolbar panels", "category": "style", "top_k": 3} | 55.3 |
+
+---
+
+Backend графа в этом прогоне: neo4j.

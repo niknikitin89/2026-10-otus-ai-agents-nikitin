@@ -4,7 +4,8 @@
 Каждый тул несет полный контракт из лекции 6: name, description (на
 английском, модель читает при каждом вызове), JSON Schema, executor
 (черный ящик для модели), result format, классы ошибок, policy.
-Runtime-механика (registry/validator/policy/retry/trace) - в runtime.py.
+Runtime-механика (registry/validator/policy/retry/trace/бюджет вызовов) -
+в runtime.py.
 """
 import json
 import os
@@ -16,7 +17,8 @@ from pathlib import Path
 from context_provider import (execute_search_standards, TOOL_DESCRIPTION as SEARCH_DESCRIPTION,
                               TOOL_NAME as SEARCH_NAME, TOOL_POLICY as SEARCH_POLICY,
                               TOOL_RESULT_EXAMPLE as SEARCH_RESULT_EXAMPLE,
-                              TOOL_SCHEMA as SEARCH_SCHEMA, TOOL_MUTATING as SEARCH_MUTATING)
+                              TOOL_SCHEMA as SEARCH_SCHEMA, TOOL_MUTATING as SEARCH_MUTATING,
+                              TOOL_MAX_CALLS_PER_RUN as SEARCH_MAX_CALLS)
 
 TOOL_DIR = Path(__file__).resolve().parent
 HW4_ROOT = TOOL_DIR.parent  # корень ДЗ: относительно него резолвятся пути
@@ -124,6 +126,19 @@ class ToolError(Exception):
         self.hint = hint
 
 
+class PathValidationError(ValueError):
+    """Недопустимый путь к файлу проекта: изоляция пути, существование, тип,
+    конвенция именования. Проверка общая для run_abaplint и подключения
+    контекста (замечание ревью ДЗ3): executor оборачивает её в
+    ToolError('semantic_error'), сервер и агент отдают её клиенту как
+    ошибку запроса."""
+
+    def __init__(self, message: str, hint: str = ""):
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
 SEVERITY_FILTER = {
     "error": {"Error"},
     "warning": {"Warning"},
@@ -132,53 +147,61 @@ SEVERITY_FILTER = {
 DEFAULT_TIMEOUT_MS = 30_000
 
 
-def _validate_semantics(file_path: str) -> Path:
+def resolve_project_file(file_path: str) -> Path:
     """Проверки, которые схема выразить не может: изоляция пути в папке проекта,
-    существование файла и конвенция именования.
+    существование файла, тип .abap и конвенция именования abapGit.
 
-    Сообщения и hints на английском: их читает модель в ReAct-цикле.
+    Одна функция на оба потребителя пути к коду - executor'а run_abaplint и
+    подключения контекста в agent.build_messages (замечание ревью ДЗ3): у
+    обоих одна граница доверия, файлы внутри корня ДЗ. Сообщения и hints на
+    английском: их читает модель в ReAct-цикле.
     """
     p = Path(file_path)
     if not p.is_absolute():
         # Детерминированная семантика: относительный путь всегда от корня ДЗ,
         # независимо от cwd запустившего процесса (как и обещает схема).
         p = HW4_ROOT / p
-    # Path containment (замечание к ДЗ2): тул работает ТОЛЬКО с файлами внутри
-    # папки проекта. resolve() разворачивает "../", normcase убирает различия
+    # Path containment (замечание к ДЗ2): работа ТОЛЬКО с файлами внутри папки
+    # проекта. resolve() разворачивает "../", normcase убирает различия
     # регистра и слэшей (Windows); граница - корень плюс разделитель, чтобы
     # путь "hw3_сосед" не притворился вложенным. Проверка fail-closed:
     # несовпадение регистронаписания каталога отвергается вместе с атакой.
     p = p.resolve()
     root_norm = os.path.normcase(str(HW4_ROOT.resolve())) + os.sep
     if not os.path.normcase(str(p)).startswith(root_norm):
-        raise ToolError(
-            "semantic_error",
+        raise PathValidationError(
             f"path escapes the project folder: {file_path}",
-            "the tool accepts files inside the project root only; use a path "
-            "relative to it, e.g. abap_copilot/fixtures/src/zcl_order_calc.clas.abap",
+            "accepts files inside the project root only; use a path relative "
+            "to it, e.g. abap_copilot/fixtures/src/zcl_order_calc.clas.abap",
         )
     if not p.is_file():
-        raise ToolError(
-            "semantic_error",
+        raise PathValidationError(
             f"file not found: {file_path}",
             "check the file path; sample files live under abap_copilot/fixtures/src/",
         )
     if p.suffix.lower() != ".abap":
-        raise ToolError(
-            "semantic_error",
+        raise PathValidationError(
             f"not an ABAP file: {file_path}",
-            "the tool accepts .abap files only",
+            "only .abap files are accepted",
         )
     # Конвенция abapGit: <имя объекта>.<тип объекта>.abap (минимум 3 сегмента).
     # abaplint молча игнорирует файлы с меньшим числом сегментов, поэтому
     # перехватываем ошибку до вызова линтера.
     if len(p.name.split(".")) < 3:
-        raise ToolError(
-            "semantic_error",
+        raise PathValidationError(
             f"file name does not follow abapGit convention: {p.name}",
             "rename the file to '<object name>.<object type>.abap', e.g. zcl_order_calc.clas.abap",
         )
     return p
+
+
+def _validate_semantics(file_path: str) -> Path:
+    """Адаптер executor'а: PathValidationError -> ToolError('semantic_error') -
+    класс ошибки, который модель умеет исправлять (исправляет аргументы)."""
+    try:
+        return resolve_project_file(file_path)
+    except PathValidationError as exc:
+        raise ToolError("semantic_error", exc.message, exc.hint) from exc
 
 
 def _run_abaplint(target: Path) -> list[dict]:
@@ -298,9 +321,9 @@ def execute_run_abaplint(args: dict) -> dict:
 # =========================================================================
 # Единый реестр тулов: определения для модели + executor-карта для runtime
 # =========================================================================
-
 def _definition(name: str, description: str, schema: dict, result_example: dict,
-                error_classes: dict, policy: str, mutating: bool) -> dict:
+                error_classes: dict, policy: str, mutating: bool,
+                max_calls_per_run: int | None = None) -> dict:
     return {
         "name": name,
         "description": description,
@@ -309,6 +332,9 @@ def _definition(name: str, description: str, schema: dict, result_example: dict,
         "error_classes": error_classes,
         "policy": policy,
         "mutating": mutating,
+        # лимит успешных вызовов на один запуск агента (None - без лимита);
+        # далее runtime отвечает budget_exceeded. Действует и на мутабельные тулы.
+        "max_calls_per_run": max_calls_per_run,
     }
 
 
@@ -318,8 +344,12 @@ TOOL_RUN_ABPACLINT = _definition(LINT_NAME, LINT_DESCRIPTION, LINT_SCHEMA,
 
 TOOL_SEARCH_STANDARDS = _definition(SEARCH_NAME, SEARCH_DESCRIPTION, SEARCH_SCHEMA,
                                     SEARCH_RESULT_EXAMPLE,
-                                    {"semantic_error": "Пустой результат поиска не является ошибкой executor (returned=0); модель обязана честно сообщить, что правило не найдено."},
-                                    SEARCH_POLICY, SEARCH_MUTATING)
+                                    {"semantic_error": "Пустой результат поиска не является ошибкой executor (returned=0); модель обязана честно сообщить, что правило не найдено.",
+                                     "transient_error": "Временный сбой провайдера эмбеддингов (LM Studio не отвечает, таймаут, 5xx). Runtime ретраит с backoff; модели ничего исправлять не нужно.",
+                                     "search_unavailable": "Поиск недоступен по причине, которую модель исправить не может: граф не засеян или недоступен, модель эмбеддингов не загружена, постоянный кэш векторов отсутствует. Не ретраится, эскалация оператору.",
+                                     "budget_exceeded": "Лимит вызовов тула на один запуск исчерпан (не более 2 поисков). Не ретраится: модель отвечает по уже полученным observation."},
+                                    SEARCH_POLICY, SEARCH_MUTATING,
+                                    max_calls_per_run=SEARCH_MAX_CALLS)
 
 # Порядок в меню модели: сначала линт (детерминированный прогон), потом стандарты.
 TOOLS = [TOOL_RUN_ABPACLINT, TOOL_SEARCH_STANDARDS]

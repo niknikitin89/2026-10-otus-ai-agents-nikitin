@@ -66,6 +66,14 @@ function reset() {
   out.textContent = ''; out.classList.remove('err'); tl.innerHTML = '';
   t0 = performance.now(); ms0 = Date.now(); first = null; stat.textContent = '';
 }
+// Ошибка запроса до старта потока (например, отклоненный путь файла: HTTP 400)
+async function showHttpError(res) {
+  let detail = `HTTP ${res.status}`;
+  try { const d = await res.json(); if (d && d.detail) detail = d.detail; } catch {}
+  out.textContent = detail;
+  out.classList.add('err');
+  stat.textContent = '';
+}
 function addEv(e) {
   const li = document.createElement('li');
   li.textContent = `[${String(Math.round(e.t_ms)).padStart(5)} мс] ${pretty(e)}`;
@@ -76,6 +84,7 @@ function pretty(e) {
     case 'context_attached': return `контекст: ${e.file} (${e.chars} симв.${e.truncated ? ', обрезан' : ''})`;
     case 'tool_start': return `тул ${e.name}(${JSON.stringify(e.args)})`;
     case 'tool_end': return `тул ${e.name} завершен за ${e.ms} мс: ${JSON.stringify(e.summary)}`;
+    case 'tokens_retracted': return `шаг ${e.step}: промежуточный текст модели (${e.chars} симв.) убран из ответа`;
     case 'done': return `готово: ${e.steps} шаг(а), режим ${e.mode}`;
     default: return e.type;
   }
@@ -87,6 +96,11 @@ function show(e) {
       stat.textContent = `первый токен: ${Math.round(first)} мс`;
     }
     out.append(e.text);
+  } else if (e.type === 'tokens_retracted') {
+    // модель написала текст и затем вызвала тул: это рассуждение перед вызовом, не ответ
+    const text = out.textContent;
+    out.textContent = e.chars > 0 ? text.slice(0, text.length - e.chars) : text;
+    first = null; stat.textContent = '';   // первым токеном станет следующий
   } else if (e.type === 'done') {
     stat.textContent += ` · весь ответ: ${e.total_ms} мс · TTFT: ${e.ttft_ms} мс · событий в таймлайне выше`;
   }
@@ -97,6 +111,7 @@ async function viaSSE() {
   reset(); abort = new AbortController();
   const res = await fetch('/chat/stream', { method: 'POST', signal: abort.signal,
     headers: { 'Content-Type': 'application/json' }, body: body() });
+  if (!res.ok) { await showHttpError(res); return; }
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = '';
   for (;;) {
@@ -119,6 +134,7 @@ async function blocking() {
   reset();
   const r = await fetch('/chat', { method: 'POST',
     headers: { 'Content-Type': 'application/json' }, body: body() });
+  if (!r.ok) { await showHttpError(r); return; }
   const d = await r.json();
   out.textContent = d.answer || '(пусто)';
   stat.textContent = `блокирующий вызов: весь ответ за ${d.total_ms} мс (TTFT = total: экран молчал до конца)`;

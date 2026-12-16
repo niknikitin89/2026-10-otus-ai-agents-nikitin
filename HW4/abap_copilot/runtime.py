@@ -1,9 +1,15 @@
-"""Мини-runtime для вызова тулов: registry, validator, policy, retry, trace.
+"""Мини-runtime для вызова тулов: registry, validator, policy, retry, trace,
+бюджет вызовов.
 
 Перенесен из ДЗ2. Новое в ДЗ3: run_tool_async - асинхронная обертка; executor
 (run_abaplint = subprocess до 30 с) и sleep в retry блокирующие, поэтому весь
 путь вызова уходит в поток через asyncio.to_thread, а event loop агента
 остается свободным для стриминга токенов.
+
+Новое в ДЗ4: дисциплина вызовов обеспечена runtime, а не только промптом.
+CallLedger ведет учет вызовов за один запуск агента: повторный вызов read-only
+тула с теми же аргументами не исполняется, а возвращает прежний результат
+(replay); вызов тула сверх его max_calls_per_run получает budget_exceeded.
 
 Архитектура из лекции 6: Tool Registry -> Schema Validator -> Policy Engine
 -> Executor -> Result Formatter, плюс Trace Logger. Retry выполняет runtime,
@@ -116,10 +122,41 @@ def check_policy(tool_def: dict, confirm_callback) -> str | None:
     return None
 
 
+# --- Call Ledger: повторные вызовы и бюджет на запуск ------------------------
+class CallLedger:
+    """Учет вызовов тулов за один запуск агента (создается в run_agent).
+
+    Хранит успешные результаты по ключу аргументов: повторный вызов read-only
+    тула с теми же аргументами не исполняется (replay), а число успешных
+    вызовов тула сравнивается с его max_calls_per_run. Неуспешные вызовы
+    бюджет не расходуют: модель не должна терять попытки из-за сбоя
+    инфраструктуры.
+    """
+
+    def __init__(self):
+        self._results: dict[tuple[str, str], dict] = {}
+
+    @staticmethod
+    def key(args) -> str:
+        """Канонический ключ аргументов: порядок полей не важен."""
+        return json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+
+    def prior(self, tool: str, key: str) -> dict | None:
+        """Прежний успешный результат такого же вызова (None - вызова не было)."""
+        return self._results.get((tool, key))
+
+    def record(self, tool: str, key: str, result: dict) -> None:
+        if result.get("status") == "OK":
+            self._results[(tool, key)] = result
+
+    def successful(self, tool: str) -> int:
+        return sum(1 for (name, _) in self._results if name == tool)
+
+
 # --- Основная точка входа (блокирующая, из ДЗ2) --------------------------------
 def run_tool(name: str, args, trace: TraceLogger | None = None,
-             confirm_callback=None) -> dict:
-    """Полный путь вызова: unknown -> policy -> validation -> executor (+retry).
+             confirm_callback=None, ledger: CallLedger | None = None) -> dict:
+    """Полный путь вызова: unknown -> policy -> validation -> budget -> executor (+retry).
 
     Возвращает компактный OK/ERROR-JSON, который runtime кладет модели
     в контекст как observation. Блокирующий: subprocess и sleep.
@@ -154,7 +191,25 @@ def run_tool(name: str, args, trace: TraceLogger | None = None,
         _trace(trace, name, "validation_error", "; ".join(violations), t0)
         return result
 
-    # 4. Executor (+ retry только для transient_error, на стороне runtime)
+    # 4. Call Ledger: повторные вызовы и бюджет на запуск
+    args_key = CallLedger.key(args)
+    if ledger is not None and not tool_def.get("mutating"):
+        prior = ledger.prior(name, args_key)
+        if prior is not None:
+            # read-only тул детерминирован: повторный вызов не исполняется
+            _trace(trace, name, "replay",
+                   "identical call: previous result returned without executing", t0)
+            return prior
+    limit = tool_def.get("max_calls_per_run")
+    if ledger is not None and limit is not None and ledger.successful(name) >= limit:
+        message = f"{name}: limit of {limit} successful calls per run reached"
+        _trace(trace, name, "budget_exceeded", message, t0)
+        return format_error(
+            "budget_exceeded", message,
+            "answer from the observations you already have; if nothing relevant "
+            "was found, state that plainly instead of rephrasing the query")
+
+    # 5. Executor (+ retry только для transient_error, на стороне runtime)
     executor = EXECUTORS[name]
     args_summary = json.dumps(args, ensure_ascii=False)
     last_error: ToolError | None = None
@@ -164,6 +219,8 @@ def run_tool(name: str, args, trace: TraceLogger | None = None,
             _trace(trace, name,
                    "executor" if attempt == 1 else f"executor retry {attempt - 1}",
                    args_summary, t0)
+            if ledger is not None:
+                ledger.record(name, args_key, result)
             return result
         except ToolError as exc:
             last_error = exc
@@ -185,18 +242,23 @@ def run_tool(name: str, args, trace: TraceLogger | None = None,
     assert last_error is not None
     result = format_error(last_error.error_class, last_error.message, last_error.hint)
     if last_error.error_class == "transient_error":
+        # ретраи исчерпаны: обещание «runtime ретраит» из hint больше не правда
         result["attempts"] = RETRY_ATTEMPTS
+        result["hint"] = (f"the runtime already retried the call "
+                          f"{RETRY_ATTEMPTS - 1} time(s) without success - do not "
+                          "repeat it yourself; escalate to the operator")
     return result
 
 
 async def run_tool_async(name: str, args, trace: TraceLogger | None = None,
-                         confirm_callback=None) -> dict:
+                         confirm_callback=None,
+                         ledger: CallLedger | None = None) -> dict:
     """Асинхронная обертка: блокирующий путь целиком в рабочем потоке.
 
     Event loop агента не замирает на время прогона линтера и retry-пауз,
     стриминг токенов продолжается параллельно с исполнением тулов.
     """
-    return await asyncio.to_thread(run_tool, name, args, trace, confirm_callback)
+    return await asyncio.to_thread(run_tool, name, args, trace, confirm_callback, ledger)
 
 
 def _trace(trace: TraceLogger | None, name: str, phase: str, detail: str, t0: float):
